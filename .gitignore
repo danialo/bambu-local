@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+BambuStudio.conf
+*.pem
+*.key
+*.log
+*.3mf
+*.gcode
+*.stl
+
+# Per-user pairing identifiers and plate records
+plates.json
+*.local.json

@@ -1,0 +1,15 @@
+[Unit]
+Description=Local P1P print progress and desktop alerts
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/p1p watch
+Restart=on-failure
+RestartSec=60
+UMask=0077
+NoNewPrivileges=true
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=default.target

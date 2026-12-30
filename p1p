@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Local P1P controller. Only the explicit start command can request a print."""
+import argparse
+import getpass
+from contextlib import closing
+import json
+import os
+import subprocess
+import sys
+import time
+
+from device import MQTT, discover
+from settings import (Blocked, CONFIG, STATE, CA, STUDIO, load_config, setup,
+                      paired_devices, pairing, require)
+from plates import Job, register
+
+COLORS={'000000':'black','FFFFFF':'white','C12E1F':'red','FCE300':'yellow','FF6A13':'orange'}
+ACTIVE={'RUNNING','PREPARE','PAUSE','SLICING'}
+
+
+def status():
+    STATE.mkdir(mode=0o700,parents=True,exist_ok=True)
+    cache=STATE/'ip'
+    if cache.is_file():
+        try:
+            with closing(MQTT(cache.read_text().strip())) as client:
+                return client.status()
+        except OSError:
+            pass
+    ip, _ = discover()
+    with closing(MQTT(ip)) as client:
+        result = client.status()
+    cache.write_text(ip)
+    return result
+
+
+def summary(p):
+    state=p['gcode_state']
+    title=p.get('subtask_name','')
+    progress=f"{state}  {title}"
+    if state in ACTIVE:
+        progress+=f"  {p['mc_percent']}%  layer {p['layer_num']}/{p['total_layer_num']}  {p['mc_remaining_time']} min left"
+    print(progress)
+    print(f"Bed {p['bed_temper']:.1f}/{p['bed_target_temper']} °C   Nozzle {p['nozzle_temper']:.1f}/{p['nozzle_target_temper']} °C")
+    for a in p['ams']['ams']:
+        for t in a['tray']:
+            c=t.get('tray_color','')[:6].upper()
+            mark='*' if str(int(a['id'])*4+int(t['id']))==str(p['ams'].get('tray_now')) else ' '
+            print(f"{mark}AMS {a['id']} slot {int(t['id'])+1}  {COLORS.get(c,c)} {t.get('tray_type','empty')}  {t.get('remain','?')}%")
+    if p['hms'] or p['print_error']:
+        print('Printer alerts',p['print_error'],p['hms'])
+
+
+def alert(p, previous):
+    state=p['gcode_state']
+    job=p.get('subtask_name','')
+    issue=bool(p['hms'] or p['print_error'])
+    event={'job':job,'state':state,'issue':issue}
+    if previous==event:
+        return event,None
+    if issue or state in ('PAUSE','FAILED'):
+        return event, f'{job} needs attention. Check the P1P display.'
+    if state=='FINISH' and previous.get('state') in ACTIVE:
+        return event, f'{job} finished. Let the plate cool and remove the part before the next print.'
+    if state=='RUNNING' and previous.get('state')=='PAUSE':
+        return event, f'{job} resumed.'
+    return event,None
+
+
+def notify(message):
+    subprocess.run(['notify-send','--app-name=P1P','--','Bambu Lab P1P',message],check=True,timeout=8)
+
+
+def watch():
+    STATE.mkdir(mode=0o700,parents=True,exist_ok=True)
+    file=STATE/'watch.json'
+    last=json.loads(file.read_text()) if file.exists() else {}
+    failures=0
+    while True:
+        try:
+            p=status()
+            event,message=alert(p,last)
+            if message:
+                notify(message)
+            if event!=last:
+                print(event,flush=True)
+                tmp=file.with_suffix('.tmp')
+                tmp.write_text(json.dumps(event))
+                os.replace(tmp,file)
+                last=event
+            failures=0
+        except (OSError,Blocked,ValueError,KeyError,subprocess.SubprocessError) as e:
+            failures+=1
+            print('Monitor check failed',type(e).__name__,flush=True)
+            if failures==3 and last.get('state') in ACTIVE:
+                notify('Lost contact during the print. Check the printer locally.')
+        time.sleep(45 if last.get('state') in ACTIVE else 150)
+
+
+def doctor():
+    """Check only local files. Never show the serial or the access code."""
+    print('Studio config:', 'found' if STUDIO.is_file() else 'missing (set P1P_STUDIO_CONFIG)')
+    print('Printer CA:', 'found' if CA.is_file() else 'missing (set P1P_CA)')
+    print('Local settings:', CONFIG)
+    print('Paired devices:', len(paired_devices()))
+    require(CA.is_file(), 'Install the Bambu printer CA or set P1P_CA.')
+    if not CONFIG.exists():
+        print('Next step: run p1p setup in a terminal.')
+        return
+    pairing()
+    data = load_config()
+    print(f"Pairing found. PLA preset {data['preset']}, bed {data['first_layer']}/{data['other_layers']} °C.")
+    print(f"{len(data['jobs'])} registered plates. Run p1p status to check the printer.")
+
+
+def configure(args):
+    require(not CONFIG.exists(), 'Configuration already exists. Run p1p doctor to inspect it.')
+    paired_devices()
+    require(CA.is_file(), 'Printer certificate missing. Check P1P_CA.')
+    require(sys.stdin.isatty(), 'Run p1p setup interactively in your own terminal.')
+    print('Use the serial shown on your P1P and the settings from your reviewed PLA profile.')
+    serial = getpass.getpass('Printer serial (hidden, never enter the access code here): ')
+    preset = args.preset or input('Exact PLA filament preset name: ').strip()
+    first = args.first_layer if args.first_layer is not None else int(input('First layer bed temperature in °C: '))
+    other = args.other_layers if args.other_layers is not None else int(input('Later layer bed temperature in °C: '))
+    setup(serial, preset, first, other)
+    print(f'Saved local settings in {CONFIG}. Next step: p1p status.')
+
+
+def describe(job):
+    print(f'{job.key}  {job.title}  {job.grams:.1f} g  {job.seconds//3600}h {job.seconds//60%60:02}m')
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    actions=parser.add_subparsers(dest='action',required=True)
+    for name, help_text in (
+        ('doctor', 'Check configuration and pairing files offline.'),
+        ('status', 'Read live state and AMS inventory.'),
+        ('list', 'List locally reviewed plates.'),
+        ('watch', 'Monitor status and send desktop notifications.'),
+        ('discover', 'Listen for the paired P1P on the LAN.'),
+    ):
+        actions.add_parser(name, help=help_text)
+    first = actions.add_parser('setup', help='Choose a local Studio pairing and PLA settings.')
+    first.add_argument('--preset', help='Exact Bambu Studio filament preset name')
+    first.add_argument('--first-layer', type=int, help='First layer bed temperature in °C')
+    first.add_argument('--other-layers', type=int, help='Subsequent layer bed temperature in °C')
+    add = actions.add_parser('add', help='Register one reviewed .gcode.3mf locally.')
+    add.add_argument('plate', help='Unique short name for this plate')
+    add.add_argument('file')
+    add.add_argument('--reviewed', required=True, action='store_true',
+                     help='Confirm you inspected the sliced plate, material and toolpath.')
+    for name in ('check','start'):
+        sub=actions.add_parser(name, help='Run preflight only.' if name=='check' else 'Start one reviewed plate.')
+        sub.add_argument('plate', help='A job name from p1p list')
+        if name=='start':
+            sub.add_argument('--bed-clear',action='store_true',required=True,
+                             help='Confirm the correct build plate is installed and clear for this job.')
+    args=parser.parse_args()
+    if args.action=='doctor':
+        doctor()
+    elif args.action=='setup':
+        configure(args)
+    elif args.action=='add':
+        describe(register(args.plate, args.file))
+    elif args.action=='status':
+        summary(status())
+    elif args.action=='watch':
+        load_config()
+        watch()
+    elif args.action=='discover':
+        print(*discover())
+    elif args.action=='list':
+        if not CONFIG.exists():
+            print('No local settings. Run p1p setup.')
+            return
+        config = load_config()
+        if not config['jobs']:
+            print('No registered plates. Run p1p add --help.')
+        failed = False
+        for key in config['jobs']:
+            try:
+                describe(Job(key, config))
+            except (OSError, Blocked, ValueError, KeyError, TypeError) as exc:
+                print(f'{key}  unavailable: {exc}', file=sys.stderr)
+                failed = True
+        require(not failed, 'One or more registered plates need attention.')
+    elif args.action=='check':
+        job=Job(args.plate)
+        p=status()
+        describe(job)
+        mapping = job.preflight(p)
+        for i, color, grams in job.materials:
+            slot = mapping[i-1]
+            print(f'PLA #{color} ({grams:.1f} g) -> AMS {slot//4} slot {slot%4+1}')
+        print('Printer checks passed. Confirm the installed bed is clear before starting.')
+    elif args.action == 'start' and args.bed_clear:
+        Job(args.plate).start()
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except (OSError,Blocked,ValueError,KeyError,EOFError,TypeError) as e:
+        print('P1P:',e,file=sys.stderr)
+        sys.exit(1)
